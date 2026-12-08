@@ -53,6 +53,7 @@ pub struct ParsedQuery {
     without_parent_hash: Option<String>,
     parsed: Parsed,
     last_block_cap: Option<u64>,
+    forced_dynamic: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +67,20 @@ enum Parsed {
 pub enum Engine {
     Legacy,
     Dynamic,
+}
+
+/// Names the engine of a query, on a client request and on a real-time request.
+/// Absent means the engine the query needs (REQ-45).
+pub const QUERY_ENGINE_HEADER: &str = "x-sqd-query-engine";
+
+impl Engine {
+    /// Reads a client `x-sqd-query-engine` value. Only `dynamic` can be forced.
+    pub fn from_header(value: &[u8]) -> anyhow::Result<Self> {
+        match value {
+            b"dynamic" => Ok(Engine::Dynamic),
+            _ => bail!("{QUERY_ENGINE_HEADER} must be \"dynamic\""),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +98,7 @@ impl ParsedQuery {
                 without_parent_hash: None,
                 parsed: Parsed::WithSets(query),
                 last_block_cap: None,
+                forced_dynamic: false,
             });
         }
 
@@ -93,14 +109,25 @@ impl ParsedQuery {
             without_parent_hash: None,
             parsed: Parsed::Legacy(query),
             last_block_cap: None,
+            forced_dynamic: false,
         })
     }
 
     pub fn engine(&self) -> Engine {
+        if self.forced_dynamic {
+            return Engine::Dynamic;
+        }
+
         match self.parsed {
             Parsed::Legacy(_) => Engine::Legacy,
             Parsed::WithSets(_) => Engine::Dynamic,
         }
+    }
+
+    /// Sends a query without sets to the dynamic engine too. The legacy parser still
+    /// validates it, so traceless routing keeps working (REQ-45).
+    pub fn force_engine(&mut self, engine: Engine) {
+        self.forced_dynamic = engine == Engine::Dynamic;
     }
 
     pub fn first_block(&self) -> u64 {
@@ -356,6 +383,26 @@ mod tests {
 
         assert_eq!(query.engine(), Engine::Legacy);
         assert_eq!(query.to_string(), json);
+    }
+
+    #[test]
+    fn a_forced_query_without_sets_runs_on_the_dynamic_engine_unchanged() {
+        let json = r#"{"type": "evm", "fromBlock": 100, "logs": [{}]}"#;
+        let mut query = parse(json);
+        query.force_engine(Engine::Dynamic);
+
+        assert_eq!(query.engine(), Engine::Dynamic);
+        assert!(query.is_traceless());
+        assert_eq!(query.to_string(), json);
+    }
+
+    #[test]
+    fn only_the_dynamic_engine_can_be_forced() {
+        assert_eq!(Engine::from_header(b"dynamic").unwrap(), Engine::Dynamic);
+
+        for value in [&b"legacy"[..], b"Dynamic", b""] {
+            assert!(Engine::from_header(value).is_err());
+        }
     }
 
     #[test]

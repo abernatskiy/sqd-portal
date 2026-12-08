@@ -49,8 +49,8 @@ use crate::{
     network::{NetworkClient, NoWorker, NotReady},
     types::{
         coded_response, error_body_response, error_response, AdaptiveParams, ChunkId, DatasetId,
-        ErrorBody, ErrorCode, ErrorResponse, ParsedQuery, RequestError, StreamRequest,
-        RETRY_AFTER_FLOOR,
+        Engine, ErrorBody, ErrorCode, ErrorResponse, ParsedQuery, RequestError, StreamRequest,
+        QUERY_ENGINE_HEADER, RETRY_AFTER_FLOOR,
     },
     utils::logging,
 };
@@ -1353,6 +1353,13 @@ where
             .await
             .map_err(IntoResponse::into_response)?;
 
+        let forced_engine = req
+            .headers()
+            .get(QUERY_ENGINE_HEADER)
+            .map(|value| Engine::from_header(value.as_bytes()))
+            .transpose()
+            .map_err(|e| RequestError::BadRequest(format!("{:#}", e)).into_response())?;
+
         let body: String = req
             .with_limited_body()
             .extract()
@@ -1363,8 +1370,14 @@ where
             return Err(RequestError::BadRequest("Query is too large".to_string()).into_response());
         }
 
-        ParsedQuery::try_from(body)
-            .map_err(|e| RequestError::BadRequest(format!("{:#}", e)).into_response())
+        let mut query = ParsedQuery::try_from(body)
+            .map_err(|e| RequestError::BadRequest(format!("{:#}", e)).into_response())?;
+
+        if let Some(engine) = forced_engine {
+            query.force_engine(engine);
+        }
+
+        Ok(query)
     }
 }
 
@@ -1631,6 +1644,29 @@ mod tests {
         config.streams.window.initial_slots = 10;
         config.streams.window.max_slots = 400;
         config
+    }
+
+    async fn extract_query(engine_header: Option<&str>) -> Result<ParsedQuery, Response> {
+        let config = Arc::new(config_with_adaptive(false));
+        let mut request = Request::builder().extension(config);
+        if let Some(value) = engine_header {
+            request = request.header(QUERY_ENGINE_HEADER, value);
+        }
+        let body = Body::from(r#"{"type": "evm", "fromBlock": 100}"#);
+
+        ParsedQuery::from_request(request.body(body).unwrap(), &()).await
+    }
+
+    #[tokio::test]
+    async fn the_engine_header_forces_the_dynamic_engine() {
+        let default = extract_query(None).await.unwrap();
+        assert_eq!(default.engine(), Engine::Legacy);
+
+        let forced = extract_query(Some("dynamic")).await.unwrap();
+        assert_eq!(forced.engine(), Engine::Dynamic);
+
+        let refused = extract_query(Some("legacy")).await.unwrap_err();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
     }
 
     fn window(
